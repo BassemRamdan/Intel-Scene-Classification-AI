@@ -1,0 +1,19 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Data and Models (Large files)
+data/
+models/*.pth
+models/*.h5
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Project specific
+.sixth/
+.gemini/
+.streamlit/
+.ipynb_checkpoints/
