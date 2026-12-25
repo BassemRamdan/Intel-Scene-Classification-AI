@@ -18,9 +18,19 @@ import torch.nn.functional as F
 from torchvision import transforms
 import base64
 from io import BytesIO
+import sys
 
-# Uncomment and adjust if model_utils is in scope:
-# from model_utils import SimpleCNN, SimpleFFNN, predict_image
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+if APP_DIR not in sys.path:
+    sys.path.insert(0, APP_DIR)
+
+from model_utils import (
+    SimpleCNN,
+    SimpleFFNN,
+    extract_conv1_feature_maps,
+    load_checkpoint_state,
+    predict_probs,
+)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CONSTANTS
@@ -35,8 +45,10 @@ CLASS_COLORS = {
     'mountain':  '#FAB005', 'sea':    '#4DABF7', 'street':  '#F06595'
 }
 DEVICE    = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-DATA_DIR  = '../data/seg_train/seg_train'
-MODELS_DIR = '../models'
+# Robust absolute path resolution based on file location
+BASE_DIR  = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR  = os.path.abspath(os.path.join(BASE_DIR, '..', 'data', 'seg_train', 'seg_train'))
+MODELS_DIR = os.path.abspath(os.path.join(BASE_DIR, '..', 'models'))
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PAGE CONFIG
@@ -648,17 +660,23 @@ def use_model(m): st.session_state.pred_model = m
 # ─────────────────────────────────────────────────────────────────────────────
 @st.cache_resource(show_spinner=False)
 def load_models():
-    # Replace with your actual model classes
+    """Load trained CNN and FFNN checkpoints with explicit error reporting."""
     try:
-        from model_utils import SimpleCNN, SimpleFFNN
-        cnn  = SimpleCNN(num_classes=len(CLASSES)).to(DEVICE)
-        ffnn = SimpleFFNN(input_size=224*224*3, num_classes=len(CLASSES)).to(DEVICE)
-        cnn.load_state_dict(torch.load(f'{MODELS_DIR}/cnn_model_weights.pth',  map_location=DEVICE))
-        ffnn.load_state_dict(torch.load(f'{MODELS_DIR}/ffnn_model_weights.pth', map_location=DEVICE))
-        cnn.eval(); ffnn.eval()
-        return cnn, ffnn
-    except Exception:
-        return None, None
+        cnn_path = os.path.join(MODELS_DIR, 'cnn_model_weights.pth')
+        ffnn_path = os.path.join(MODELS_DIR, 'ffnn_model_weights.pth')
+        if not os.path.exists(cnn_path) or not os.path.exists(ffnn_path):
+            missing = [p for p in (cnn_path, ffnn_path) if not os.path.exists(p)]
+            return None, None, f"Missing weight file(s): {', '.join(missing)}"
+
+        cnn = SimpleCNN(num_classes=len(CLASSES)).to(DEVICE)
+        ffnn = SimpleFFNN(input_size=224 * 224 * 3, num_classes=len(CLASSES)).to(DEVICE)
+        cnn.load_state_dict(load_checkpoint_state(cnn_path, DEVICE))
+        ffnn.load_state_dict(load_checkpoint_state(ffnn_path, DEVICE))
+        cnn.eval()
+        ffnn.eval()
+        return cnn, ffnn, None
+    except Exception as exc:
+        return None, None, str(exc)
 
 @st.cache_data(show_spinner=False)
 def load_histories():
@@ -704,7 +722,8 @@ def get_color_distribution():
                 g_hist += np.histogram(arr[:,:,1], bins=256, range=(0,256))[0]
                 b_hist += np.histogram(arr[:,:,2], bins=256, range=(0,256))[0]
                 count += 1
-            except Exception: pass
+            except (OSError, ValueError):
+                continue
     if count > 0:
         return r_hist / count, g_hist / count, b_hist / count
     return None, None, None
@@ -713,7 +732,7 @@ def img_to_b64(pil_img, size=(220, 220)):
     pil_img.resize(size, Image.LANCZOS).save(buf, format="JPEG", quality=88)
     return base64.b64encode(buf.getvalue()).decode()
 
-cnn_model, ffnn_model  = load_models()
+cnn_model, ffnn_model, models_error = load_models()
 cnn_hist,  ffnn_hist   = load_histories()
 class_stats, total_imgs = get_stats()
 
@@ -731,10 +750,11 @@ with st.sidebar:
     """, unsafe_allow_html=True)
 
     NAV = [
-        ('Dashboard',  '<i class="bi bi-grid-1x2-fill"></i>',   'bi bi-grid-1x2-fill'),
-        ('Predict',    '<i class="bi bi-crosshair2"></i>',       'bi bi-crosshair2'),
-        ('Compare',    '<i class="bi bi-bar-chart-steps"></i>',  'bi bi-bar-chart-steps'),
-        ('Analytics',  '<i class="bi bi-activity"></i>',         'bi bi-activity'),
+        ('Dashboard',     '<i class="bi bi-grid-1x2-fill"></i>',   'bi bi-grid-1x2-fill'),
+        ('Predict',       '<i class="bi bi-crosshair2"></i>',       'bi bi-crosshair2'),
+        ('Compare',       '<i class="bi bi-bar-chart-steps"></i>',  'bi bi-bar-chart-steps'),
+        ('Analytics',     '<i class="bi bi-activity"></i>',         'bi bi-activity'),
+        ('Visualization', '<i class="bi bi-eye-fill"></i>',         'bi bi-eye-fill'),
     ]
     for page, _icon, _bi in NAV:
         if st.button(
@@ -822,7 +842,7 @@ if st.session_state.page == 'Dashboard':
 
             ax.set_yticks(y_pos)
             ax.set_yticklabels(
-                [f"{CLASS_ICONS.get(c,'')}  {c.capitalize()}" for c in classes],
+                [c.capitalize() for c in classes],
                 fontsize=9, color=PLT_TEXT, fontweight='600'
             )
             ax.invert_yaxis()
@@ -838,6 +858,7 @@ if st.session_state.page == 'Dashboard':
             ax.set_xlim(0, max_val * 1.15)
             fig.tight_layout(pad=1.5)
             st.pyplot(fig, use_container_width=True)
+            plt.close(fig)
         else:
             st.info("No training data found at the configured path.")
 
@@ -920,6 +941,7 @@ if st.session_state.page == 'Dashboard':
             ax.axis('equal')
             fig.tight_layout()
             st.pyplot(fig, use_container_width=True)
+            plt.close(fig)
         else:
             st.info("Split data not found.")
         st.markdown("</div>", unsafe_allow_html=True)
@@ -958,6 +980,7 @@ if st.session_state.page == 'Dashboard':
             ax.legend(facecolor=PLT_SURFACE, edgecolor=PLT_GRID, labelcolor=PLT_TEXT, fontsize=8)
             fig.tight_layout(pad=1.5)
             st.pyplot(fig, use_container_width=True)
+            plt.close(fig)
         else:
             st.info("Not enough data to calculate color distribution.")
         st.markdown("</div>", unsafe_allow_html=True)
@@ -1018,30 +1041,20 @@ elif st.session_state.page == 'Predict':
 
     with col_res:
         if uploaded:
-            with st.spinner("Running inference…"):
-                transform = transforms.Compose([
-                    transforms.Resize((224, 224)),
-                    transforms.ToTensor(),
-                    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
-                ])
-                img_t = transform(img).unsqueeze(0).to(DEVICE)
-
-                if active_model:
-                    with torch.no_grad():
-                        out   = active_model(img_t)
-                        probs = F.softmax(out, dim=1).squeeze().cpu().numpy()
-                    pred_idx = int(np.argmax(probs))
-                    label    = CLASSES[pred_idx]
-                    conf     = float(probs[pred_idx])
-                else:
-                    # Demo fallback when models aren't loaded
-                    probs    = np.random.dirichlet(np.ones(len(CLASSES)))
+            if active_model is None:
+                st.error(
+                    f"⚠️ Selected {st.session_state.pred_model} weights are unavailable "
+                    f"({models_error or 'not loaded'}). Verify the files under `models/`."
+                )
+            else:
+                with st.spinner("Running inference…"):
+                    probs    = predict_probs(img, active_model, DEVICE)
                     pred_idx = int(np.argmax(probs))
                     label    = CLASSES[pred_idx]
                     conf     = float(probs[pred_idx])
 
-            # Result card
-            st.markdown(f"""
+                # Result card
+                st.markdown(f"""
             <div class="result-card" style="margin-bottom:22px;">
               <span class="result-emoji">{CLASS_ICONS.get(label,'🔍')}</span>
               <div class="result-label">{label}</div>
@@ -1051,16 +1064,16 @@ elif st.session_state.page == 'Predict':
             </div>
             """, unsafe_allow_html=True)
 
-            # Probability bars (HTML, no matplotlib needed)
-            sorted_pairs = sorted(zip(CLASSES, probs), key=lambda x: -x[1])
-            bars_html = ""
-            for cls, p in sorted_pairs:
-                fill_color = CLASS_COLORS.get(cls, PLT_ACCENT1)
-                is_top     = cls == label
-                box_shadow = f"box-shadow: 0 0 8px {fill_color}66;" if is_top else ""
-                font_w     = "color:#fff;font-weight:700;" if is_top else ""
-                
-                bars_html += f"""
+                # Probability bars (HTML, no matplotlib needed)
+                sorted_pairs = sorted(zip(CLASSES, probs), key=lambda x: -x[1])
+                bars_html = ""
+                for cls, p in sorted_pairs:
+                    fill_color = CLASS_COLORS.get(cls, PLT_ACCENT1)
+                    is_top     = cls == label
+                    box_shadow = f"box-shadow: 0 0 8px {fill_color}66;" if is_top else ""
+                    font_w     = "color:#fff;font-weight:700;" if is_top else ""
+                    
+                    bars_html += f"""
 <div class="conf-row">
   <span class="conf-label" style="{font_w}">{CLASS_ICONS.get(cls,'')} {cls}</span>
   <div class="conf-bar-bg">
@@ -1069,7 +1082,7 @@ elif st.session_state.page == 'Predict':
   <span class="conf-val">{p*100:.1f}%</span>
 </div>"""
 
-            st.markdown(f"""
+                st.markdown(f"""
 <div class="section-card">
   <div class="section-card-title" style="margin-bottom:16px;">📊 Confidence Breakdown</div>
   {bars_html}
@@ -1234,6 +1247,7 @@ elif st.session_state.page == 'Compare':
         st.markdown('<div class="section-card" style="padding:20px;">', unsafe_allow_html=True)
         st.markdown('<div class="section-card-title" style="margin-bottom:14px;">📉 Training Curves</div>', unsafe_allow_html=True)
         st.pyplot(fig, use_container_width=True)
+        plt.close(fig)
         st.markdown('</div>', unsafe_allow_html=True)
 
     else:
@@ -1340,6 +1354,7 @@ elif st.session_state.page == 'Analytics':
                 fig.tight_layout(pad=2.5)
                 st.markdown('<div class="section-card" style="padding:20px;">', unsafe_allow_html=True)
                 st.pyplot(fig, use_container_width=True)
+                plt.close(fig)
                 st.markdown('</div>', unsafe_allow_html=True)
 
     else:
@@ -1359,43 +1374,32 @@ elif st.session_state.page == 'Visualization':
     </div>
     """, unsafe_allow_html=True)
 
-    if MODEL_PATH_CNN.exists():
+    if cnn_model is not None:
         try:
-            device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-            model = SimpleCNN(num_classes=6).to(device)
-            model.load_state_dict(torch.load(MODEL_PATH_CNN, map_location=device)['model_state_dict'])
-            
             uploaded_file = st.file_uploader("📁 Upload an image", type=['jpg', 'jpeg', 'png'], key="vis_uploader")
             if uploaded_file:
                 image = Image.open(uploaded_file).convert('RGB')
-                
+
                 # Grid layout for image + feature maps
                 col1, col2 = st.columns([0.8, 3.2], gap="large")
-                
+
                 with col1:
                     st.markdown('<div style="margin-top:12px; font-weight:700; color:#9CA3AF; font-size:10pt;">Input Image</div>', unsafe_allow_html=True)
                     st.image(image, width=210, use_container_width=False)
                     st.markdown('<div style="margin-top:24px; font-weight:700; color:#9CA3AF; font-size:10pt;">Layer 1 Output (32 filters)</div>', unsafe_allow_html=True)
 
                 with col2:
-                    transform = get_transform()
-                    img_tensor = transform(image).unsqueeze(0).to(device)
-                    
-                    model.eval()
-                    with torch.no_grad():
-                        features = model.conv1(img_tensor)  # (1, 32, 224, 224)
-                        
-                    feature_maps = features.squeeze().cpu()  # (32, 224, 224)
-                    
+                    feature_maps = extract_conv1_feature_maps(cnn_model, image, DEVICE)
+
                     cols = st.columns(8, gap="small")  # 8 columns
-                    for i in range(32):
+                    for i in range(min(32, feature_maps.shape[0])):
                         with cols[i % 8]:
-                            ax = plt.figure(figsize=(1.2, 1.2))
+                            fig = plt.figure(figsize=(1.2, 1.2))
                             plt.imshow(feature_maps[i], cmap='viridis')
                             plt.axis('off')
                             plt.tight_layout(pad=0)
-                            st.pyplot(ax, use_container_width=False)
-                            plt.close()
+                            st.pyplot(fig, use_container_width=False)
+                            plt.close(fig)
 
                     st.markdown("<br><br>", unsafe_allow_html=True)
                     st.markdown("""
@@ -1406,8 +1410,8 @@ elif st.session_state.page == 'Visualization':
 
         except Exception as e:
             st.error(f"Visualization error: {e}")
-            st.info("Make sure your CNN model file is not corrupted.")
+            st.info("Make sure the uploaded image is valid and CNN weights match SimpleCNN.")
     else:
-        st.warning("⚠️ CNN model not found. Please train the CNN first.")
+        st.warning(f"⚠️ CNN model not loaded ({models_error or 'missing weights'}). Please check `models/cnn_model_weights.pth`.")
 
 # ─────────────────────────────────────────────────────────────────────────────
